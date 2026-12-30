@@ -89,27 +89,45 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
   var KEY = 'tr_photo_test';
   var state = load();
   var items = [], running = false, paused = false, wake = null;
+  var live = null, hop = null, hidAt = 0, returned = false, route = 'try', misses = 0, blind = false; // route: try, direct or relay
   var piece = BIG;
   var stats = blank();
 
-  function blank() { return { ms: 0, bytes: 0, hiccups: 0, resumed: 0, left: 0, prepMs: 0 }; }
+  function blank() { return { ms: 0, bytes: 0, hiccups: 0, resumed: 0, left: 0, prepMs: 0, awayMs: 0, awake: false, directBytes: 0, directMs: 0, relayBytes: 0, relayMs: 0 }; }
   function load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } }
   function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
   function say(t) { $('msg').textContent = t || ''; }
-  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function wait(ms) { return new Promise(function (r) { hop = r; setTimeout(r, ms); }); }
+  function rate(b, ms) { return ms ? Math.round(b / MB / (ms / 60000)) + ' MB a minute' : 'not used'; }
   function size(b) { return b >= 1024 * MB ? (b / 1024 / MB).toFixed(2) + ' GB' : (b / MB).toFixed(1) + ' MB'; }
   function time(ms) { var s = Math.round(ms / 1000); return s < 60 ? s + ' sec' : Math.floor(s / 60) + ' min ' + (s % 60) + ' sec'; }
   function print(f) { return f.name + '|' + f.size; }
 
   // Plain text body on purpose: Apps Script does not answer the browser's extra permission check for JSON.
+  async function send(url, opt, limit) {
+    var stop = live = new AbortController();
+    var timer = setTimeout(function () { stop.abort(); }, limit);
+    opt.method = 'POST'; opt.signal = stop.signal;
+    try {
+      var r = await fetch(url, opt);
+      return { ok: r.ok, text: await r.text() };
+    } finally { clearTimeout(timer); live = null; }
+  }
+
   async function api(body) {
     body.pin = state.pin;
-    var stop = new AbortController();
-    var timer = setTimeout(function () { stop.abort(); }, 180000);
-    try {
-      var r = await fetch(state.url, { method: 'POST', body: JSON.stringify(body), signal: stop.signal });
-      return await r.json();
-    } finally { clearTimeout(timer); }
+    var r = JSON.parse((await send(state.url, { body: JSON.stringify(body) }, 120000)).text);
+    // Only trust a reply that really answers the question asked.
+    var answers = r.ok === false || (body.action === 'album' && r.albumId) || (body.action === 'start' && r.id) ||
+      ((body.action === 'chunk' || body.action === 'status') && typeof r.received === 'number');
+    if (!answers) throw new Error('Unclear reply from the script');
+    return r;
+  }
+
+  // Sends one piece straight from the phone to Google.
+  async function straight(url, blob, offset) {
+    var r = await send(url, { body: blob, headers: { 'X-Goog-Upload-Command': 'upload', 'X-Goog-Upload-Offset': String(offset) } }, 120000);
+    if (!r.ok) throw new Error('Google refused a piece');
   }
 
   function draw() {
@@ -153,15 +171,20 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
     var vids = items.filter(function (i) { return /^video\//.test(i.mime); }).length;
     var big = Math.max.apply(null, items.map(function (i) { return i.file.size; }));
     var lines = [
+      'Page version 2',
       'Files: ' + items.length + ' (' + vids + ' videos)',
       'In album: ' + ok,
       'Failed: ' + bad.length,
       'Sent: ' + size(stats.bytes) + ' in ' + time(stats.ms),
-      'Speed: ' + (stats.ms ? (stats.bytes / MB / (stats.ms / 60000)).toFixed(0) + ' MB a minute' : 'n/a'),
+      'Away from the page: ' + stats.left + ' times, ' + time(stats.awayMs),
+      'Speed while on the page: ' + rate(stats.bytes, stats.ms - stats.awayMs),
+      'Route: ' + (route === 'direct' ? 'straight to Google' + (blind ? ', replies unreadable' : '') : route === 'relay' ? 'through the script only' : 'not decided'),
+      'Straight to Google: ' + rate(stats.directBytes, stats.directMs),
+      'Through the script: ' + rate(stats.relayBytes, stats.relayMs),
+      'Screen kept awake: ' + (stats.awake ? 'yes' : 'no'),
       'Biggest file: ' + size(big),
       'Phone getting files ready: ' + time(stats.prepMs),
       'Retries: ' + stats.hiccups + ', files continued part way: ' + stats.resumed,
-      'Times you left the page: ' + stats.left,
       'File types: ' + Array.from(new Set(items.map(function (i) { return i.mime; }))).join(', '),
       'Phone: ' + ((navigator.userAgent.match(/iPhone OS [\d_]+|Android [\d.]+/) || ['other'])[0]).replace(/_/g, '.')
     ];
@@ -185,40 +208,62 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
   }
 
   async function sendFile(item) {
-    var f = item.file, k = print(f), up = state.open[k], tries = 0, good = 0, began = false, mine = false;
+    var f = item.file, k = print(f), up = state.open[k], tries = 0, good = 0, began = false, mine = false, tried = -1, sending = false;
     item.sent = 0;
     while (true) {
       while (paused) await wait(300);
+      returned = false; sending = false;
       try {
         if (!up) {
-          var s = await api({ action: 'start', name: f.name, mime: item.mime, size: f.size, albumId: state.albumId });
+          var s = await api({ action: 'start', name: f.name, mime: item.mime, size: f.size, albumId: state.albumId, origin: location.origin });
           if (!s.ok) throw s;
-          up = state.open[k] = { id: s.id, step: s.step }; save();
+          up = state.open[k] = { id: s.id, step: s.step, direct: s.direct }; save();
           item.sent = 0; began = true;
         } else if (!began) {
           var q = await api({ action: 'status', id: up.id });
           if (!q.ok) throw q;
-          var got = q.done ? f.size : q.received;
-          if (mine) stats.bytes += Math.max(0, got - item.sent); // arrived, but the reply was lost
-          if (q.done) break;
+          if (mine) stats.bytes += Math.max(0, q.received - item.sent); // arrived, but the reply was lost
+          if (tried >= 0) { // did the last straight piece get through?
+            if (q.received > tried) { route = 'direct'; misses = 0; blind = true; tries = 0; }
+            else if (route === 'try' && ++misses >= 2) route = 'relay';
+            if (q.received <= tried) blind = false;
+            tried = -1;
+          }
           item.sent = q.received; began = true;
+          if (q.done) break;
           if (q.received) stats.resumed++;
         }
-        var len = Math.max(up.step, Math.floor(piece / up.step) * up.step);
-        var blob = f.slice(item.sent, item.sent + len);
-        var data = await toText(blob);
-        mine = true;
-        var r = await api({ action: 'chunk', id: up.id, offset: item.sent, data: data });
-        if (!r.ok) throw r;
+        var left = f.size - item.sent, t = Date.now();
+        // The last bit always goes through the script, which files it in the album.
+        if (route !== 'relay' && up.direct && left > SMALL) {
+          var most = Math.min(piece, left - 1);
+          var blob = f.slice(item.sent, item.sent + Math.floor(most / up.step) * up.step);
+          mine = true; sending = true; tried = item.sent;
+          await straight(up.direct, blob, item.sent);
+          route = 'direct'; misses = 0; tried = -1;
+          item.sent += blob.size;
+          stats.directBytes += blob.size; stats.directMs += Date.now() - t;
+        } else {
+          blob = f.slice(item.sent, item.sent + Math.max(up.step, Math.floor(piece / up.step) * up.step));
+          var data = await toText(blob);
+          mine = true;
+          var r = await api({ action: 'chunk', id: up.id, offset: item.sent, data: data });
+          if (!r.ok) throw r;
+          item.sent = r.received;
+          stats.relayBytes += blob.size; stats.relayMs += Date.now() - t;
+          if (r.done) { stats.bytes += blob.size; break; }
+        }
         stats.bytes += blob.size;
-        item.sent = r.received; tries = 0; progress();
+        tries = 0; progress();
         if (++good >= 3) { piece = Math.min(BIG, piece * 2); good = 0; } // connection is fine again, speed up
-        if (r.done) break;
       } catch (e) {
         if (e && e.fatal) { delete state.open[k]; save(); throw new Error(e.error); }
-        stats.hiccups++; tries++; good = 0;
-        if (e && e.restart) { delete state.open[k]; save(); up = null; }
+        stats.hiccups++; good = 0;
+        if (e && e.restart) { delete state.open[k]; save(); up = null; tried = -1; }
         began = false; // ask how much arrived before sending more
+        if (returned || document.hidden) { tried = -1; await wait(300); continue; } // you left the page: not the connection's fault
+        if (blind && sending) continue; // it probably arrived and only the reply was unreadable, so just check
+        tries++;
         piece = Math.max(SMALL, piece / 2);
         if (tries > 6) throw new Error(e && (e.error || e.message) || 'Connection problem');
         $('line').textContent = 'Connection problem, trying again.';
@@ -247,11 +292,16 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
   }
 
   async function awake() {
-    try { if (navigator.wakeLock && !document.hidden) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+    try { if (navigator.wakeLock && !document.hidden) { wake = await navigator.wakeLock.request('screen'); stats.awake = true; } } catch (e) {}
   }
   document.addEventListener('visibilitychange', function () {
     if (!running) return;
-    if (document.hidden) stats.left++; else awake();
+    if (document.hidden) { stats.left++; hidAt = Date.now(); return; }
+    if (hidAt) stats.awayMs += Date.now() - hidAt;
+    hidAt = 0; returned = true; awake();
+    // iPhones freeze a transfer when you leave. Drop it now and carry on from where it got to.
+    if (live) live.abort();
+    if (hop) hop();
   });
   window.addEventListener('beforeunload', function (e) { if (running) e.preventDefault(); });
 
