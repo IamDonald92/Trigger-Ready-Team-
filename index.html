@@ -55,7 +55,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
 
   <section id="work" hidden>
     <h2 id="albumName"></h2>
-    <div id="keep" class="keep" hidden>Keep this page open and on screen until it finishes.</div>
+    <div id="keep" class="keep" hidden>Keep this page open and on screen until it finishes. If your screen dims, tap it.</div>
     <input id="pick" type="file" accept="image/*,video/*" multiple>
     <label for="pick" class="btn" id="pickLabel">Choose photos and videos</label>
     <p id="picking" class="dim" hidden>Your phone is preparing the files. Videos can take a while.</p>
@@ -93,7 +93,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
   var piece = BIG;
   var stats = blank();
 
-  function blank() { return { ms: 0, bytes: 0, hiccups: 0, resumed: 0, left: 0, prepMs: 0, awayMs: 0, awake: false, directBytes: 0, directMs: 0, relayBytes: 0, relayMs: 0 }; }
+  function blank() { return { ms: 0, bytes: 0, hiccups: 0, resumed: 0, left: 0, prepMs: 0, awayMs: 0, awake: false, why: '', directBytes: 0, directMs: 0, relayBytes: 0, relayMs: 0, relayN: 0 }; }
   function load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } }
   function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
   function say(t) { $('msg').textContent = t || ''; }
@@ -171,7 +171,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
     var vids = items.filter(function (i) { return /^video\//.test(i.mime); }).length;
     var big = Math.max.apply(null, items.map(function (i) { return i.file.size; }));
     var lines = [
-      'Page version 2',
+      'Page version 3',
       'Files: ' + items.length + ' (' + vids + ' videos)',
       'In album: ' + ok,
       'Failed: ' + bad.length,
@@ -181,7 +181,8 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
       'Route: ' + (route === 'direct' ? 'straight to Google' + (blind ? ', replies unreadable' : '') : route === 'relay' ? 'through the script only' : 'not decided'),
       'Straight to Google: ' + rate(stats.directBytes, stats.directMs),
       'Through the script: ' + rate(stats.relayBytes, stats.relayMs),
-      'Screen kept awake: ' + (stats.awake ? 'yes' : 'no'),
+      'Screen kept awake: ' + (stats.awake ? 'yes' : 'no' + (stats.why ? ', ' + stats.why : '')),
+      'Finishing each file: ' + (stats.relayN ? (stats.relayMs / stats.relayN / 1000).toFixed(1) + ' sec' : 'n/a'),
       'Biggest file: ' + size(big),
       'Phone getting files ready: ' + time(stats.prepMs),
       'Retries: ' + stats.hiccups + ', files continued part way: ' + stats.resumed,
@@ -235,7 +236,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
         }
         var left = f.size - item.sent, t = Date.now();
         // The last bit always goes through the script, which files it in the album.
-        if (route !== 'relay' && up.direct && left > SMALL) {
+        if (route !== 'relay' && up.direct && left > up.step) {
           var most = Math.min(piece, left - 1);
           var blob = f.slice(item.sent, item.sent + Math.floor(most / up.step) * up.step);
           mine = true; sending = true; tried = item.sent;
@@ -250,7 +251,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
           var r = await api({ action: 'chunk', id: up.id, offset: item.sent, data: data });
           if (!r.ok) throw r;
           item.sent = r.received;
-          stats.relayBytes += blob.size; stats.relayMs += Date.now() - t;
+          stats.relayBytes += blob.size; stats.relayMs += Date.now() - t; stats.relayN++;
           if (r.done) { stats.bytes += blob.size; break; }
         }
         stats.bytes += blob.size;
@@ -292,7 +293,7 @@ pre{white-space:pre-wrap;font:14px/1.5 ui-monospace,monospace;margin:0 0 12px}
   }
 
   async function awake() {
-    try { if (navigator.wakeLock && !document.hidden) { wake = await navigator.wakeLock.request('screen'); stats.awake = true; } } catch (e) {}
+    try { if (navigator.wakeLock && !document.hidden) { wake = await navigator.wakeLock.request('screen'); stats.awake = true; } else if (!navigator.wakeLock) stats.why = 'not supported'; } catch (e) { stats.why = e.name; }
   }
   document.addEventListener('visibilitychange', function () {
     if (!running) return;
